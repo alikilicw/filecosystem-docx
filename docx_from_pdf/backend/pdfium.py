@@ -20,6 +20,9 @@ INVISIBLE_TEXT_RENDER_MODE = pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE
 # system without the Office fonts names these; Word users have the originals,
 # which set the text exactly the same width.
 OFFICE_EQUIVALENTS = {
+    # Tesseract's OCR layer: a font with no glyphs, which no machine has.
+    # The scan's real typeface is unknown, so the text gets a common one.
+    "glyphlessfont": "Arial",
     "carlito": "Calibri",
     "caladea": "Cambria",
     "liberation sans": "Arial",

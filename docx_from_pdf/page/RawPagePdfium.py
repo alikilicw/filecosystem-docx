@@ -42,10 +42,31 @@ class RawPagePdfium(RawPage):
         if settings["ocr"] == 1:
             raise SystemExit("OCR feature is planned but not implemented yet.")
         include = "hidden" if settings["ocr"] == 2 else "visible"
-        return self.page_engine.extract_text_blocks(sort=settings.get("sort"), include=include)
+        self._ocr_layer = settings["ocr"] == 2
+        blocks = self.page_engine.extract_text_blocks(sort=settings.get("sort"), include=include)
+        if settings["ocr"] == 0 and not self._has_text(blocks):
+            # A scanned page that was OCR-ed is a picture with the words drawn
+            # invisibly over it. Those words are the page's text: they become
+            # the Word text, and the picture of the same words is left out
+            # (as with ocr=2), or the reader would get the text twice.
+            hidden = self.page_engine.extract_text_blocks(sort=settings.get("sort"), include="hidden")
+            if self._has_text(hidden):
+                self._ocr_layer = True
+                return hidden
+        return blocks
+
+    @staticmethod
+    def _has_text(blocks):
+        return any(
+            char["c"].strip()
+            for block in blocks
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+            for char in span.get("chars", [])
+        )
 
     def _preprocess_images(self, **settings):
-        if settings["ocr"] == 2:
+        if settings["ocr"] == 2 or getattr(self, "_ocr_layer", False):
             return []
         return ImagesExtractor(self.page_engine).extract_images(settings["clip_image_res_ratio"])
 

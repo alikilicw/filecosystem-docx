@@ -71,6 +71,11 @@ Fixes, each measured on the benchmark below:
   now make one table cell the size and colour of the box.
 - **Numbered lists restarting at 1** went on counting from the previous list
   ("4." instead of "1."): a new numbering instance always gets a start value.
+- **OCR-ed scans came out as pictures.** An OCR tool draws the words it read
+  invisibly over the scan, and only visible text was taken, so the Word file
+  got the picture and no text. A page with no visible text but an invisible
+  layer now takes that layer as its text, leaving the scan out (it shows the
+  same words); Tesseract's glyphless font becomes Arial.
 
 ## Service
 
