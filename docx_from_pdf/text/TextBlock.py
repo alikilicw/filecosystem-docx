@@ -1,0 +1,626 @@
+# -*- coding: utf-8 -*-
+
+'''Text block objects based on PDF raw dict extracted with ``PDFium``.
+
+Data structure based on this `link <PDF text extraction schema>`_::
+
+    {
+        # raw dict
+        # --------------------------------
+        'type': 0,
+        'bbox': (x0,y0,x1,y1),
+        'lines': [ lines ]
+
+        # introduced dict
+        # --------------------------------
+        'before_space': bs,
+        'after_space': as,
+        'line_space': ls,
+
+        'alignment': 0,
+        'left_space': 10.0,
+        'right_space': 0.0,
+
+        'tab_stops': [15.4, 35.0]
+    }
+'''
+
+from docx.shared import (Pt,Inches)
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
+from .Lines import Lines
+from .TextSpan import TextSpan
+from ..image.ImageSpan import ImageSpan
+from ..common.share import (RectType, TextAlignment, lower_round)
+from ..common.Block import Block
+from ..common.share import (rgb_component_from_name, lower_round)
+from ..common import constants
+from ..common import docx
+from ..common import lists
+
+
+class TextBlock(Block):
+    '''Text block.'''
+    def __init__(self, raw:dict=None):
+        raw = raw or {}
+        
+        # remove key 'bbox' since it is calculated from contained lines
+        if 'bbox' in raw: raw.pop('bbox') 
+        super().__init__(raw)
+
+        # collect lines
+        self.lines = Lines(parent=self).restore(raw.get('lines', []))
+
+        # set type
+        self.set_text_block()
+
+
+    @property
+    def text(self):
+        '''Text content in block. Note image is counted as a placeholder ``<image>``.'''
+        lines_text = [line.text for line in self.lines]
+        return ''.join(lines_text)
+
+    @property
+    def raw_text(self):
+        '''Raw text content in block without considering images.'''
+        lines_text = [line.raw_text for line in self.lines]
+        return ''.join(lines_text)
+
+    @property
+    def white_space_only(self):
+        '''If this block contains only white space or not. If True, this block is safe to be removed.'''
+        return all(line.white_space_only for line in self.lines)
+
+    @property
+    def text_direction(self):
+        '''All lines contained in text block must have same text direction. 
+        Otherwise, set normal direction.
+        '''            
+        return self.lines.text_direction
+
+    @property
+    def average_row_gap(self):
+        '''Average distance between adjacent two physical rows.'''
+        idx = 1 if self.is_horizontal_text else 0
+        rows = self.lines.group_by_physical_rows()
+        num = len(rows)
+
+        # no gap if single row
+        if num==1: return None
+        
+        # multi-lines block
+        block_height = self.bbox[idx+2]-self.bbox[idx]
+        f_max_row_height = lambda row: max(abs(line.bbox[idx+2]-line.bbox[idx]) for line in row)
+        sum_row_height = sum(map(f_max_row_height, rows))
+        return (block_height-sum_row_height) / (num-1)
+    
+
+    @property
+    def row_count(self):
+        '''Count of physical rows.'''
+        return len(self.lines.group_by_physical_rows())
+
+
+    def store(self):
+        res = super().store()
+        res.update({
+            'lines': self.lines.store()
+        })
+        return res
+
+
+    def add(self, line_or_lines):
+        '''Add line or lines to TextBlock.'''        
+        if isinstance(line_or_lines, (Lines, list, tuple)):
+            for line in line_or_lines:
+                self.lines.append(line)
+        else:
+            self.lines.append(line_or_lines)
+
+
+    def plot(self, page):
+        '''Plot block/line/span area for debug purpose.
+        
+        Args:
+            page (PDF page): pdf page.
+        '''
+        # block border in blue
+        blue = rgb_component_from_name('blue')   
+        super().plot(page, stroke=blue, dashes='[3.0 3.0] 0')
+
+        # lines and spans
+        for line in self.lines:
+            # line border in red
+            red = rgb_component_from_name('red')
+            line.plot(page, stroke=red)
+
+            # span regions in random color
+            for span in line.spans:
+                c = rgb_component_from_name('')                
+                span.plot(page, color=c)
+
+
+    def parse_text_format(self, shapes):
+        '''Parse text format with style represented by rectangles.
+        
+        Args:
+            shapes (Shapes): Shapes representing potential styles applied on blocks.
+        '''
+        flag = False
+
+        # use each rectangle (a specific text format) to split line spans
+        for shape in shapes:
+
+            # a same style shape applies on only one block
+            # EXCEPTION: hyperlink shape is determined in advance
+            if not shape.equal_to_type(RectType.HYPERLINK) and shape.is_determined: continue
+
+            # any intersection with current block?
+            if not self.bbox.intersects(shape.bbox): continue
+
+            # yes, then go further to lines in block
+            if self.lines.parse_text_format(shape):
+                flag = True
+
+        return flag
+
+
+    def parse_horizontal_spacing(self, bbox,
+                    line_separate_threshold:float,
+                    line_break_width_ratio:float,
+                    line_break_free_space_ratio:float,
+                    lines_left_aligned_threshold:float,
+                    lines_right_aligned_threshold:float,
+                    lines_center_aligned_threshold:float):
+        ''' Set horizontal spacing based on lines layout and page bbox.
+        
+        * The general spacing is determined by paragraph alignment and indentation.
+        * The detailed spacing of block lines is determined by tab stops.
+
+        Multiple alignment modes may exist in block (due to improper organized lines
+        from ``PDFium``), e.g. some lines align left, and others right. In this case,
+        **LEFT** alignment is set, and use ``TAB`` to position each line.
+        '''
+        # NOTE: in PDFium CS, horizontal text direction is same with positive x-axis,
+        # while vertical text is on the contrary, so use f = -1 here
+        idx0, idx1, f = (0, 2, 1.0) if self.is_horizontal_text else (3, 1, -1.0)
+        
+        # text alignment
+        self.alignment = self._parse_alignment(bbox, 
+            (idx0, idx1, f),
+            line_separate_threshold,
+            lines_left_aligned_threshold,
+            lines_right_aligned_threshold,
+            lines_center_aligned_threshold)
+
+        # if still can't decide, set LEFT by default and ensure position by TAB stops        
+        if self.alignment == TextAlignment.NONE:
+            self.alignment = TextAlignment.LEFT
+            self.lines.parse_tab_stop(line_separate_threshold)
+        
+        # adjust left/right indentation:
+        # - set single side indentation if single line
+        # - add minor space if multi-lines
+        row_count = self.row_count
+        if row_count==1 and self.alignment == TextAlignment.LEFT:
+            self.right_space = 0
+
+        elif row_count==1 and self.alignment == TextAlignment.RIGHT:
+            self.left_space = 0
+        
+        elif row_count==1 and self.alignment == TextAlignment.CENTER:
+            self.left_space = 0
+            self.right_space = 0
+        
+        # parse line break
+        self.lines.parse_line_break(bbox, 
+            line_break_width_ratio, 
+            line_break_free_space_ratio)
+        if self.parent.__class__.__name__ == 'Cell' and not any(self.parent.border_width):
+            self.lines.preserve_table_cell_line_breaks()
+
+
+    def parse_relative_line_spacing(self):
+        '''Calculate relative line spacing, e.g. `spacing = 1.02`.  Relative line spacing is based on standard 
+        single line height, which is font-related. 
+
+        .. note::
+            The line spacing could be updated automatically when changing the font size, while the layout might
+            be broken in exact spacing mode, e.g. overlapping of lines.
+        '''
+        # return default line spacing if any images exists
+        for line in self.lines:
+            if list(span for span in line.spans if isinstance(span, ImageSpan)):
+                self.line_space = constants.DEFAULT_LINE_SPACING
+                return
+
+        # otherwise, calculate average line spacing
+        idx = 1 if self.is_horizontal_text else 0
+        block_height = self.bbox[idx+2]-self.bbox[idx]
+        
+        # An approximate expression: 
+        # standard_line_height * relative_line_spacing = block_height
+        rows = self.lines.group_by_physical_rows()        
+        fun_max_line_height = lambda line: max(span.line_height for span in line.spans)
+        fun_max_row_height = lambda row: max(fun_max_line_height(line) for line in row)
+        standard_height = sum(fun_max_row_height(row) for row in rows)
+        line_space = block_height/standard_height
+
+        # overlap may exist when multi-rows, so set minimum spacing  -> default spacing
+        if len(rows)>1: line_space = max(line_space, constants.DEFAULT_LINE_SPACING)
+        self.line_space = line_space
+
+
+    def parse_exact_line_spacing(self):
+        '''Calculate exact line spacing, e.g. `spacing = Pt(12)`. 
+
+        The layout of pdf text block: line-space-line-space-line, excepting space before first line, 
+        i.e. space-line-space-line, when creating paragraph in docx. So, an average line height is 
+        ``space+line``. Then, the height of first line can be adjusted by updating paragraph before-spacing.
+
+        .. note::
+            Compared with the relative spacing mode, it has a more precise layout, but less flexible editing
+            ability, especially changing the font size.
+        '''
+
+        # check text direction
+        idx = 1 if self.is_horizontal_text else 0       
+
+        spacing_lines = Lines([
+            line for line in self.lines
+            if any(isinstance(span, TextSpan) for span in line.spans)
+        ]) or self.lines
+
+        bbox = spacing_lines[0].bbox   # first line
+        first_line_height = bbox[idx+2] - bbox[idx]
+        block_height = spacing_lines.bbox[idx+2]-spacing_lines.bbox[idx]
+        
+        # average line spacing
+        rows = spacing_lines.group_by_physical_rows(sorted=True)
+        count = len(rows) # count of rows
+        preserve_borderless_cell_spacing = (
+            self.parent.__class__.__name__ == 'Cell' and
+            not any(self.parent.border_width)
+        )
+        if count > 1:
+            line_space = (block_height-first_line_height)/(count-1)
+        else:
+            line_space = block_height        
+        if preserve_borderless_cell_spacing and count > 1:
+            row_spacings = [
+                abs(rows[row_index+1].bbox[idx] - rows[row_index].bbox[idx])
+                for row_index in range(count-1)
+            ]
+            line_space = max(line_space, max(row_spacings))
+        self.line_space = line_space
+
+        # since the line height setting in docx may affect the original bbox in pdf, 
+        # it's necessary to update the before spacing:
+        # taking bottom left corner of first line as the reference point                
+        self.before_space += first_line_height - line_space
+
+        # if before spacing is negative, set to zero and adjust calculated line spacing accordingly
+        if self.before_space < 0:
+            if not preserve_borderless_cell_spacing:
+                self.line_space += self.before_space / count
+            self.before_space = 0.0
+
+
+    def make_docx(self, p):
+        '''Create paragraph for a text block.
+
+        Refer to ``python-docx`` doc for details on text format:
+
+        * https://python-docx.readthedocs.io/en/latest/user/text.html
+        * https://python-docx.readthedocs.io/en/latest/api/enum/WdAlignParagraph.html#wdparagraphalignment
+        
+        Args:
+            p (Paragraph): ``python-docx`` paragraph instance.
+
+        .. note::
+            The left position of paragraph is set by paragraph indent, rather than ``TAB`` stop.
+        '''
+        pf = docx.reset_paragraph_format(p)
+        item = self._list_item()
+        float_image_spans = (
+            bool(self.raw_text.strip())
+            and bool(self.lines.image_spans)
+            and self.parent.__class__.__name__ != 'Cell'
+        )
+
+        # ------------------------------------
+        # vertical spacing
+        # ------------------------------------
+        before_spacing = max(round(self.before_space, 1), 0.0)
+        after_spacing = max(round(self.after_space, 1), 0.0)
+        if float_image_spans and self.line_space_type == 0:
+            preserved_flow_height = self.before_space + self.line_space - constants.TINY_DIST
+            after_spacing = max(after_spacing, round(preserved_flow_height, 1))
+        pf.space_before = Pt(before_spacing)
+        pf.space_after = Pt(after_spacing)        
+
+        # line spacing
+        if self.line_space_type==0: # exact line spacing
+            pf.line_spacing = Pt(round(self.line_space, 1))
+        else: # relative line spacing
+            pf.line_spacing = round(self.line_space, 2)
+
+        # ------------------------------------
+        # horizontal alignment
+        # ------------------------------------
+        # (1) set paragraph indentation
+        # NOTE: different left spacing setting in case first line indent and hanging
+        left_space  = self.left_space        
+        if self.first_line_space<0: # in case hanging
+            left_space -= self.first_line_space           
+        
+        pf.left_indent  = Pt(left_space)
+        pf.right_indent  = Pt(self.right_space)
+        pf.first_line_indent = Pt(self.first_line_space)
+
+        # (2) set alignment mode and adjust indentation:
+        # round indention on the opposite side to lower bound (inches), so it saves more space to 
+        # avoid unexpected line break
+        if self.alignment==TextAlignment.LEFT:
+            pf.alignment = WD_ALIGN_PARAGRAPH.LEFT            
+            # set tab stops to ensure line position
+            for pos in self.tab_stops:
+                pf.tab_stops.add_tab_stop(Pt(self.left_space + pos))
+            
+            # adjust right indent
+            d = lower_round(self.right_space/constants.ITP, 1)
+            pf.right_indent = Inches(d)
+
+        elif self.alignment==TextAlignment.RIGHT:
+            pf.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            
+            # adjust left indent
+            d = lower_round(left_space/constants.ITP, 1)
+            pf.left_indent = Inches(d)
+
+        elif self.alignment==TextAlignment.CENTER:
+            pf.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+            # adjust both left and right indent
+            d = lower_round(left_space/constants.ITP, 1)
+            pf.left_indent = Inches(d)
+            d = lower_round(self.right_space/constants.ITP, 1)
+            pf.right_indent = Inches(d)
+
+        else:
+            pf.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+        if item:
+            lists.apply(
+                p, item["info"],
+                indent=self.left_space + (item["text_x"] - self.bbox.x0),
+                hanging=item["text_x"] - item["x"],
+                x=item["x"],
+                size=item["size"],
+                color=f"{item['color']:06X}" if isinstance(item["color"], int) else None,
+                font=item["font"],
+            )
+            pf.tab_stops.clear_all()
+            for line in self.lines:
+                line.tab_stop = 0
+            # Word draws the marker now; drop it from the text, and a line
+            # left empty with it.
+            lists.drop_marker(item)
+            lines = Lines([line for line in self.lines
+                           if any(not getattr(s, 'skip_docx', False) for s in line.spans)])
+        else:
+            lines = self.lines
+
+        # ------------------------------------
+        # add lines
+        # ------------------------------------
+        if float_image_spans:
+            image_only_lines = Lines([
+                line for line in self.lines
+                if line.image_spans and not line.raw_text.strip()
+            ])
+            text_lines = Lines([
+                line for line in self.lines
+                if line.raw_text.strip()
+            ])
+            image_only_lines.sort_in_reading_order()
+            text_lines.sort_in_reading_order()
+            for line in image_only_lines:
+                line.make_docx(p, float_images=True)
+            for i, line in enumerate(text_lines):
+                if not line.tab_stop and self.tab_stops:
+                    line_offset = round(line.bbox.x0-self.bbox.x0, 1)
+                    line.tab_stop = sum(
+                        1 for tab_stop in self.tab_stops
+                        if tab_stop <= line_offset
+                    )
+                line.make_docx(p)
+                self._add_wrap_space(p, line, text_lines[i+1] if i+1 < len(text_lines) else None)
+        else:
+            for i, line in enumerate(lines):
+                line.make_docx(p)
+                self._add_wrap_space(p, line, lines[i+1] if i+1 < len(lines) else None)
+
+        return p
+
+    def _list_item(self):
+        """(marker meaning, marker line, x where the text starts) when this
+        paragraph is a list item: a marker, then a gap, then text."""
+        if not self.is_horizontal_text or not self.lines or self.lines.image_spans:
+            return None
+        first = min(self.lines, key=lambda line: (round(line.bbox.y0), line.bbox.x0))
+        row = sorted((line for line in self.lines if line is first or line.in_same_row(first)),
+                     key=lambda line: line.bbox.x0)
+        return lists.row_marker(row)
+
+    @staticmethod
+    def _add_wrap_space(p, line, next_line):
+        """Keep the space a PDF drops where a line wraps.
+
+        A PDF positions each row on its own, so the space between the last word
+        of a row and the first word of the next is usually not in the text at
+        all. Without it Word joins the two words ("aylık ödemeyi" becomes
+        "aylıködemeyi"). Not after a hyphen (a word split across rows) or in
+        scripts written without spaces.
+        """
+        if next_line is None or line.line_break or line.in_same_row(next_line):
+            return
+        text, following = line.raw_text, next_line.raw_text
+        if not text or not following or text[-1].isspace() or following[0].isspace():
+            return
+        if text[-1] in '-­‐' or ord(text[-1]) >= 0x2e80 or ord(following[0]) >= 0x2e80:
+            return
+        last = p._p[-1] if len(p._p) else None
+        if last is not None and last.tag == qn('w:r') and last.text:
+            last.text = last.text + ' '
+        else:
+            p.add_run(' ')
+
+
+
+    @staticmethod
+    def _word_gaps(row):
+        """Ink gaps between the words of a row of lines, in points."""
+        gaps, previous, boundary = [], None, False
+        for line in row:
+            for span in line.spans:
+                for char in getattr(span, 'chars', []):
+                    if not char.c.strip():
+                        boundary = True
+                        continue
+                    if previous is not None and boundary:
+                        gaps.append(char.bbox.x0 - previous.bbox.x1)
+                    previous = char
+                    boundary = char.c != char.c.rstrip()
+        return gaps
+
+    def _stretched(self, rows):
+        """Whether the first rows' word gaps are clearly wider than the last
+        row's, which a justified paragraph leaves at their natural width."""
+        last = sorted(self._word_gaps(rows[-1]))
+        others = sorted(g for row in rows[:-1] for g in self._word_gaps(row))
+        if len(last) < 2 or len(others) < 3:
+            return False
+        natural = last[len(last) // 2]
+        typical = others[len(others) // 2]
+        return typical > natural * 1.1 + 0.15
+
+    def _parse_alignment(self, bbox,
+                    text_direction_param:tuple, 
+                    line_separate_threshold:float,
+                    lines_left_aligned_threshold:float,
+                    lines_right_aligned_threshold:float,
+                    lines_center_aligned_threshold:float):
+        '''Detect text alignment mode based on layout of internal lines. It can't decide when only
+        one line, in such case, the alignment mode is determined by externally check.
+        
+        Args:
+            text_direction_param (tuple): ``(x0_index, x1_index, direction_factor)``, 
+                e.g. ``(0, 2, 1)`` for horizontal text, while ``(3, 1, -1)`` for vertical text.
+        '''
+        # indexes based on text direction
+        idx0, idx1, f = text_direction_param
+
+        # check external position: text block to parent layout
+        d_left   = round((self.bbox[idx0]-bbox[idx0])*f, 1) # left margin
+        d_right  = round((bbox[idx1]-self.bbox[idx1])*f, 1) # right margin
+        d_center = round((d_left-d_right)/2.0, 1)           # center margin
+        d_left   = max(d_left, 0.0)
+        d_right  = max(d_right, 0.0)
+        W = abs(bbox[idx1]-bbox[idx0]) # bbox width
+
+        # NOTE: set horizontal space
+        self.left_space  = d_left
+        self.right_space = d_right
+
+        # --------------------------------------------------------------------------
+        # First priority: 
+        # significant distance exists in any two adjacent lines -> set NONE temporarily. 
+        # Assign left-align to it later and ensure exact position of each line by TAB stop. 
+        # --------------------------------------------------------------------------
+        rows = self.lines.group_by_physical_rows() # lines in each physical row
+        for row in rows:
+            if len(row)==1: continue
+            dis = [(row[i].bbox[idx0]-row[i-1].bbox[idx1])*f>=line_separate_threshold \
+                        for i in range(1, len(row))]
+            if any(dis):
+                return TextAlignment.NONE
+
+        # --------------------------------------------------------------------------
+        # determined by position to external bbox if one line only
+        # the priority: center > left > right
+        # --------------------------------------------------------------------------
+        # |    ============    | -> center
+        # |   ================ | -> left
+        # |        =========== | -> right
+        def external_alignment():
+            # Centred only with real space on both sides: a line that nearly
+            # fills the width has equal small margins whatever its alignment.
+            # A picture alone keeps centring: set left with its indent, a
+            # full-width picture overflows the text width and is pushed aside.
+            picture_only = all(line.image_spans and not line.raw_text.strip() for line in self.lines)
+            if abs(d_center) < lines_center_aligned_threshold and \
+                    (picture_only or min(d_left, d_right) >= 0.08 * W):
+                return TextAlignment.CENTER
+            elif d_left <= 0.25*W:
+                return TextAlignment.LEFT
+            else:
+                return TextAlignment.RIGHT
+        
+        if len(rows) == 1: return external_alignment()
+
+        # --------------------------------------------------------------------------
+        # Check alignment of internal lines:
+        # When count of lines >= 3:
+        # - left-alignment based on lines excepting the first line
+        # - right-alignment based on lines excepting the last line
+        # the exact position of first line is considered by first-line-indent
+        # =========     =======   =========  | =========   =========
+        # =========   =========     =======  |   =======   =======
+        # =========   =========     =======  |
+        # ======      =========     =====    |
+        # --------------------------------------------------------------------------
+        X0 = [lines[0].bbox[idx0]  for lines in rows]
+        X1 = [lines[-1].bbox[idx1] for lines in rows]
+        X  = [(x0+x1)/2.0 for (x0, x1) in zip(X0, X1)]
+
+        if len(rows) >= 3: X0, X1 = X0[1:], X1[0:-1]
+        left_aligned   = abs(max(X0)-min(X0))<=lines_left_aligned_threshold
+        right_aligned  = abs(max(X1)-min(X1))<=lines_right_aligned_threshold
+        center_aligned = abs(max(X)-min(X))<=lines_center_aligned_threshold # coarse margin for center alignment
+
+        if left_aligned and right_aligned:
+            # need further external check if two lines only
+            alignment = TextAlignment.JUSTIFY if len(rows)>=3 else external_alignment()
+            if alignment == TextAlignment.LEFT and self._stretched(rows):
+                alignment = TextAlignment.JUSTIFY
+
+        elif left_aligned and len(rows) == 2 and f == 1 and self._stretched(rows):
+            # Two lines: the last line of a justified paragraph is short, so
+            # only the first line's stretched word spacing tells.
+            alignment = TextAlignment.JUSTIFY
+
+        elif center_aligned:
+            alignment = TextAlignment.CENTER
+
+        elif left_aligned:            
+            alignment = TextAlignment.LEFT
+
+        elif right_aligned:
+            # Two lines only: a ragged left edge is right alignment, unless
+            # the first line starts further in (a first-line indent).
+            first_x0, second_x0 = (lines[0].bbox[idx0] * f for lines in rows[:2])
+            if len(rows) >= 3 or second_x0 > first_x0 + lines_left_aligned_threshold:
+                alignment = TextAlignment.RIGHT
+            else:
+                alignment = TextAlignment.LEFT
+
+        else:
+            alignment = TextAlignment.NONE
+        
+        # set first line space in case left/justify
+        if alignment==TextAlignment.LEFT or alignment==TextAlignment.JUSTIFY:
+            self.first_line_space = rows[0][0].bbox[idx0] - rows[1][0].bbox[idx0]
+        
+        return alignment
